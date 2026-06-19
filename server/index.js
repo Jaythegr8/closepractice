@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const path = require('path');
 const { initializeDatabase, getDb } = require('./db');
+const scrapers = require('./scrapers');
 
 const app = express();
 const PORT = 3000;
@@ -445,15 +446,19 @@ app.get('/api/communities', authenticateToken, (req, res) => {
 
 // Create community
 app.post('/api/communities', authenticateToken, requireManager, (req, res) => {
-  const { name, location, price_range, floor_plans, incentives, talking_points } = req.body;
+  const { name, location, price_range, floor_plans, incentives, talking_points, sync_url, sync_enabled } = req.body;
   if (!name || !location || !price_range) {
     return res.status(400).json({ error: 'name, location, and price_range are required' });
   }
   try {
     const result = db.prepare(`
-      INSERT INTO communities (name, location, price_range, floor_plans, incentives, talking_points)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(name, location, price_range, JSON.stringify(floor_plans || []), incentives || '', talking_points || '');
+      INSERT INTO communities (name, location, price_range, floor_plans, incentives, talking_points, sync_url, sync_enabled)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      name, location, price_range, 
+      JSON.stringify(floor_plans || []), incentives || '', talking_points || '', 
+      sync_url || null, sync_enabled ? 1 : 0
+    );
     const community = db.prepare('SELECT * FROM communities WHERE id = ?').get(result.lastInsertRowid);
     res.status(201).json({ community });
   } catch (err) {
@@ -464,17 +469,18 @@ app.post('/api/communities', authenticateToken, requireManager, (req, res) => {
 
 // Update community
 app.put('/api/communities/:id', authenticateToken, requireManager, (req, res) => {
-  const { name, location, price_range, floor_plans, incentives, talking_points } = req.body;
+  const { name, location, price_range, floor_plans, incentives, talking_points, sync_url, sync_enabled } = req.body;
   try {
     const existing = db.prepare('SELECT id FROM communities WHERE id = ?').get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'Community not found' });
 
     db.prepare(`
-      UPDATE communities SET name=?, location=?, price_range=?, floor_plans=?, incentives=?, talking_points=?
+      UPDATE communities SET name=?, location=?, price_range=?, floor_plans=?, incentives=?, talking_points=?, sync_url=?, sync_enabled=?
       WHERE id=?
     `).run(
       name, location, price_range,
       JSON.stringify(floor_plans || []), incentives || '', talking_points || '',
+      sync_url || null, sync_enabled !== undefined ? (sync_enabled ? 1 : 0) : 0,
       req.params.id
     );
     const community = db.prepare('SELECT * FROM communities WHERE id = ?').get(req.params.id);
@@ -494,6 +500,108 @@ app.delete('/api/communities/:id', authenticateToken, requireManager, (req, res)
     res.json({ message: 'Community deleted' });
   } catch (err) {
     console.error('Error deleting community:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Sync community data from website (manager only)
+app.post('/api/communities/:id/sync', authenticateToken, requireManager, async (req, res) => {
+  const communityId = req.params.id;
+  const { url } = req.body;
+
+  try {
+    const community = db.prepare('SELECT * FROM communities WHERE id = ?').get(communityId);
+    if (!community) {
+      return res.status(404).json({ error: 'Community not found' });
+    }
+
+    const syncUrl = url || community.sync_url;
+    if (!syncUrl) {
+      return res.status(400).json({ error: 'Sync URL is required (either in request body or stored for the community)' });
+    }
+
+    console.log(`Starting sync for community ${communityId} (${community.name}) with URL: ${syncUrl}`);
+    
+    // Scrape the website
+    const scrapedData = await scrapers.scrape(syncUrl);
+    
+    const floorPlansJson = JSON.stringify(scrapedData.floor_plans || []);
+    const lastSyncedAt = new Date().toISOString();
+
+    // Update community table with scraped data and sync fields
+    db.prepare(`
+      UPDATE communities
+      SET name = ?,
+          location = ?,
+          price_range = ?,
+          floor_plans = ?,
+          incentives = ?,
+          talking_points = ?,
+          sync_url = ?,
+          last_synced_at = ?
+      WHERE id = ?
+    `).run(
+      scrapedData.name || community.name,
+      scrapedData.location || community.location,
+      scrapedData.price_range || community.price_range,
+      floorPlansJson,
+      scrapedData.incentives || community.incentives,
+      scrapedData.talking_points || community.talking_points,
+      syncUrl,
+      lastSyncedAt,
+      communityId
+    );
+
+    // Get the updated community
+    const updatedCommunity = db.prepare('SELECT * FROM communities WHERE id = ?').get(communityId);
+
+    // Determine fields found and missing
+    const fields_found = [];
+    const fields_missing = [];
+    if (scrapedData.confidence) {
+      for (const [field, level] of Object.entries(scrapedData.confidence)) {
+        if (level === 'high' || level === 'medium') {
+          fields_found.push(field);
+        } else {
+          fields_missing.push(field);
+        }
+      }
+    }
+
+    res.json({
+      community: updatedCommunity,
+      sync_result: {
+        fields_found,
+        fields_missing,
+        last_synced: lastSyncedAt
+      }
+    });
+
+  } catch (err) {
+    console.error('Error syncing community:', err);
+    res.status(500).json({ error: `Sync failed: ${err.message}` });
+  }
+});
+
+// Check last sync status/timestamp (authenticated users)
+app.get('/api/communities/:id/sync-status', authenticateToken, (req, res) => {
+  const communityId = req.params.id;
+
+  try {
+    const community = db.prepare('SELECT id, name, sync_url, last_synced_at, sync_enabled FROM communities WHERE id = ?').get(communityId);
+    if (!community) {
+      return res.status(404).json({ error: 'Community not found' });
+    }
+
+    res.json({
+      community_id: community.id,
+      name: community.name,
+      sync_url: community.sync_url || null,
+      last_synced_at: community.last_synced_at || null,
+      sync_enabled: !!community.sync_enabled
+    });
+  } catch (err) {
+    console.error('Error fetching sync status:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -948,6 +1056,66 @@ function generateFallbackScore(transcript) {
   };
 }
 
+// Automatic community sync check on startup (runs in background)
+async function runAutoSyncCheck() {
+  console.log('Running automatic community sync check on startup...');
+  try {
+    const communities = db.prepare('SELECT id, name, sync_url, last_synced_at FROM communities WHERE sync_enabled = 1').all();
+    
+    for (const community of communities) {
+      if (!community.sync_url) continue;
+
+      let shouldSync = false;
+      if (!community.last_synced_at) {
+        shouldSync = true;
+      } else {
+        const lastSynced = new Date(community.last_synced_at);
+        const now = new Date();
+        const diffTime = Math.abs(now - lastSynced);
+        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+        if (diffDays >= 7) {
+          shouldSync = true;
+        }
+      }
+
+      if (shouldSync) {
+        console.log(`Auto-sync triggered for community: ${community.name} (${community.id})`);
+        try {
+          const scrapedData = await scrapers.scrape(community.sync_url);
+          const floorPlansJson = JSON.stringify(scrapedData.floor_plans || []);
+          const lastSyncedAt = new Date().toISOString();
+
+          db.prepare(`
+            UPDATE communities
+            SET name = ?,
+                location = ?,
+                price_range = ?,
+                floor_plans = ?,
+                incentives = ?,
+                talking_points = ?,
+                last_synced_at = ?
+            WHERE id = ?
+          `).run(
+            scrapedData.name || community.name,
+            scrapedData.location || community.location,
+            scrapedData.price_range || community.price_range,
+            floorPlansJson,
+            scrapedData.incentives || community.incentives,
+            scrapedData.talking_points || community.talking_points,
+            lastSyncedAt,
+            community.id
+          );
+          console.log(`Auto-sync completed successfully for: ${community.name}`);
+        } catch (err) {
+          console.error(`Auto-sync failed for community ${community.name}:`, err);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Error running auto-sync check on startup:', err);
+  }
+}
+
 // Catch-all: serve frontend for non-API routes
 app.use((req, res) => {
   if (!req.path.startsWith('/api')) {
@@ -971,4 +1139,7 @@ app.listen(PORT, '0.0.0.0', () => {
     console.warn('⚠️  OPENAI_API_KEY not set — AI persona responses will be simulated.');
     console.warn('   Set the environment variable for real OpenAI-powered buyer personas.');
   }
+  
+  // Trigger auto-sync check on startup
+  runAutoSyncCheck();
 });

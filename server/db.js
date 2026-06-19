@@ -42,6 +42,9 @@ function initializeDatabase() {
       floor_plans TEXT NOT NULL DEFAULT '[]',
       incentives TEXT DEFAULT '',
       talking_points TEXT DEFAULT '',
+      sync_url TEXT,
+      last_synced_at TEXT,
+      sync_enabled INTEGER DEFAULT 0,
       created_at TEXT DEFAULT (datetime('now'))
     );
 
@@ -79,6 +82,29 @@ function initializeDatabase() {
       FOREIGN KEY (scenario_id) REFERENCES scenarios(id)
     );
   `);
+
+  // Ensure Phase 3 communities columns exist
+  try {
+    db.prepare("ALTER TABLE communities ADD COLUMN sync_url TEXT").run();
+  } catch (err) {
+    if (!err.message.includes('duplicate column name') && !err.message.includes('already exists')) {
+      console.error('Error adding sync_url column:', err);
+    }
+  }
+  try {
+    db.prepare("ALTER TABLE communities ADD COLUMN last_synced_at TEXT").run();
+  } catch (err) {
+    if (!err.message.includes('duplicate column name') && !err.message.includes('already exists')) {
+      console.error('Error adding last_synced_at column:', err);
+    }
+  }
+  try {
+    db.prepare("ALTER TABLE communities ADD COLUMN sync_enabled INTEGER DEFAULT 0").run();
+  } catch (err) {
+    if (!err.message.includes('duplicate column name') && !err.message.includes('already exists')) {
+      console.error('Error adding sync_enabled column:', err);
+    }
+  }
 
   // Seed test users
   const existingUser = db.prepare('SELECT id FROM users WHERE email = ?').get('test@example.com');
