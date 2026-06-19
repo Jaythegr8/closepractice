@@ -2,5 +2,8 @@ node_modules/
 client/dist/
 client/node_modules/
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 .env
 .DS_Store

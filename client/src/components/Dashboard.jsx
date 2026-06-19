@@ -14,7 +14,7 @@ const personaColors = {
   'Linda': '#9f7aea'
 };
 
-export default function Dashboard({ userName }) {
+export default function Dashboard({ userName, isManager }) {
   const [scenarios, setScenarios] = useState([]);
   const [pastSessions, setPastSessions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -66,6 +66,13 @@ export default function Dashboard({ userName }) {
           <h1 style={styles.headerTitle}>ClosePractice</h1>
         </div>
         <div style={styles.headerRight}>
+          <button onClick={() => navigate('/leaderboard')} style={styles.navBtn}>Leaderboard</button>
+          {isManager && (
+            <>
+              <button onClick={() => navigate('/manager/dashboard')} style={styles.navBtn}>Manager Dashboard</button>
+              <button onClick={() => navigate('/manager/communities')} style={styles.navBtn}>Communities</button>
+            </>
+          )}
           <span style={styles.userName}>{userName}</span>
           <button onClick={logout} style={styles.logoutBtn}>Logout</button>
         </div>
@@ -138,6 +145,7 @@ const styles = {
   headerTitle: { fontSize: '22px', fontWeight: '700', color: '#1a365d', margin: 0 },
   headerRight: { display: 'flex', alignItems: 'center', gap: '16px' },
   userName: { fontSize: '14px', color: '#4a5568', fontWeight: '500' },
+  navBtn: { padding: '6px 12px', borderRadius: '6px', border: '1px solid #e2e8f0', background: 'white', color: '#4a5568', cursor: 'pointer', fontSize: '12px' },
   logoutBtn: {
     padding: '6px 16px', borderRadius: '6px', border: '1px solid #e2e8f0',
     background: 'white', color: '#4a5568', cursor: 'pointer', fontSize: '13px'
