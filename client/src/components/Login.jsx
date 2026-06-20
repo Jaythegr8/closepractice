@@ -17,7 +17,9 @@ export default function Login({ onLogin }) {
       const data = await login(email, password);
       setToken(data.token);
       localStorage.setItem('userName', data.user.name);
-      onLogin(data.user.name);
+      const isManager = data.user.role === 'manager';
+      localStorage.setItem('isManager', isManager ? 'true' : 'false');
+      onLogin(data.user.name, isManager);
       navigate('/dashboard');
     } catch (err) {
       setError(err.message);

@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const path = require('path');
 const { initializeDatabase, getDb } = require('./db');
+const scrapers = require('./scrapers');
 
 const app = express();
 const PORT = 3000;
@@ -46,6 +47,30 @@ function authenticateToken(req, res, next) {
   });
 }
 
+// Manager auth middleware
+function requireManager(req, res, next) {
+  const user = req.user;
+  const role = db.prepare('SELECT role FROM roles WHERE user_id = ?').get(user.id);
+  if (!role || role.role !== 'manager') {
+    return res.status(403).json({ error: 'Manager role required' });
+  }
+  next();
+}
+
+// --- Utility: get community context text ---
+function getCommunityContext(community) {
+  if (!community) return '';
+  let plans = '';
+  try {
+    const floorPlans = JSON.parse(community.floor_plans || '[]');
+    plans = floorPlans.map(p => `- ${p.name} (${p.beds}BR/${p.baths}BA, ${p.sqft.toLocaleString()} sqft, from ${(p.price / 1000).toFixed(0)}k)`).join('\n');
+  } catch { plans = community.floor_plans; }
+  return `Community: ${community.name} — ${community.location}. Price range: ${community.price_range}.
+Floor plans:
+${plans}
+Current incentives: ${community.incentives || ''}`;
+}
+
 // --- API Routes ---
 
 // Health check
@@ -78,12 +103,15 @@ app.post('/api/login', (req, res) => {
       { expiresIn: '24h' }
     );
 
+    const role = db.prepare('SELECT role FROM roles WHERE user_id = ?').get(user.id);
+
     res.json({
       token,
       user: {
         id: user.id,
         name: user.name,
-        email: user.email
+        email: user.email,
+        role: role ? role.role : 'rep'
       }
     });
   } catch (err) {
@@ -92,10 +120,36 @@ app.post('/api/login', (req, res) => {
   }
 });
 
-// Get scenarios list
+// Get scenarios list (from community_personas with dynamic community context)
 app.get('/api/scenarios', authenticateToken, (req, res) => {
   try {
-    const scenarios = db.prepare('SELECT id, persona_name, persona_description, objection_focus, objective FROM scenarios').all();
+    const personas = db.prepare(`
+      SELECT cp.id, cp.persona_name, cp.persona_description, cp.buyer_traits,
+             cp.objection_focus, cp.objective, cp.community_id,
+             c.name as community_name, c.location, c.price_range,
+             c.floor_plans, c.incentives
+      FROM community_personas cp
+      JOIN communities c ON cp.community_id = c.id
+    `).all();
+
+    const scenarios = personas.map(p => {
+      const community = {
+        name: p.community_name,
+        location: p.location,
+        price_range: p.price_range,
+        floor_plans: p.floor_plans,
+        incentives: p.incentives
+      };
+      const context = getCommunityContext(community);
+      return {
+        id: p.id,
+        persona_name: p.persona_name,
+        persona_description: p.persona_description,
+        objection_focus: p.objection_focus,
+        objective: p.objective
+      };
+    });
+
     res.json({ scenarios });
   } catch (err) {
     console.error('Error fetching scenarios:', err);
@@ -377,6 +431,456 @@ app.get('/api/sessions', authenticateToken, (req, res) => {
   }
 });
 
+// --- Community CRUD (manager only) ---
+
+// List communities
+app.get('/api/communities', authenticateToken, (req, res) => {
+  try {
+    const communities = db.prepare('SELECT * FROM communities ORDER BY name').all();
+    res.json({ communities });
+  } catch (err) {
+    console.error('Error listing communities:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Create community
+app.post('/api/communities', authenticateToken, requireManager, (req, res) => {
+  const { name, location, price_range, floor_plans, incentives, talking_points, sync_url, sync_enabled } = req.body;
+  if (!name || !location || !price_range) {
+    return res.status(400).json({ error: 'name, location, and price_range are required' });
+  }
+  try {
+    const result = db.prepare(`
+      INSERT INTO communities (name, location, price_range, floor_plans, incentives, talking_points, sync_url, sync_enabled)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      name, location, price_range, 
+      JSON.stringify(floor_plans || []), incentives || '', talking_points || '', 
+      sync_url || null, sync_enabled ? 1 : 0
+    );
+    const community = db.prepare('SELECT * FROM communities WHERE id = ?').get(result.lastInsertRowid);
+    res.status(201).json({ community });
+  } catch (err) {
+    console.error('Error creating community:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Update community
+app.put('/api/communities/:id', authenticateToken, requireManager, (req, res) => {
+  const { name, location, price_range, floor_plans, incentives, talking_points, sync_url, sync_enabled } = req.body;
+  try {
+    const existing = db.prepare('SELECT id FROM communities WHERE id = ?').get(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Community not found' });
+
+    db.prepare(`
+      UPDATE communities SET name=?, location=?, price_range=?, floor_plans=?, incentives=?, talking_points=?, sync_url=?, sync_enabled=?
+      WHERE id=?
+    `).run(
+      name, location, price_range,
+      JSON.stringify(floor_plans || []), incentives || '', talking_points || '',
+      sync_url || null, sync_enabled !== undefined ? (sync_enabled ? 1 : 0) : 0,
+      req.params.id
+    );
+    const community = db.prepare('SELECT * FROM communities WHERE id = ?').get(req.params.id);
+    res.json({ community });
+  } catch (err) {
+    console.error('Error updating community:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Delete community
+app.delete('/api/communities/:id', authenticateToken, requireManager, (req, res) => {
+  try {
+    const existing = db.prepare('SELECT id FROM communities WHERE id = ?').get(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Community not found' });
+    db.prepare('DELETE FROM communities WHERE id = ?').run(req.params.id);
+    res.json({ message: 'Community deleted' });
+  } catch (err) {
+    console.error('Error deleting community:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Sync community data from website (manager only)
+app.post('/api/communities/:id/sync', authenticateToken, requireManager, async (req, res) => {
+  const communityId = req.params.id;
+  const { url } = req.body;
+
+  try {
+    const community = db.prepare('SELECT * FROM communities WHERE id = ?').get(communityId);
+    if (!community) {
+      return res.status(404).json({ error: 'Community not found' });
+    }
+
+    const syncUrl = url || community.sync_url;
+    if (!syncUrl) {
+      return res.status(400).json({ error: 'Sync URL is required (either in request body or stored for the community)' });
+    }
+
+    console.log(`Starting sync for community ${communityId} (${community.name}) with URL: ${syncUrl}`);
+    
+    // Scrape the website
+    const scrapedData = await scrapers.scrape(syncUrl);
+    
+    const floorPlansJson = JSON.stringify(scrapedData.floor_plans || []);
+    const lastSyncedAt = new Date().toISOString();
+
+    // Update community table with scraped data and sync fields
+    db.prepare(`
+      UPDATE communities
+      SET name = ?,
+          location = ?,
+          price_range = ?,
+          floor_plans = ?,
+          incentives = ?,
+          talking_points = ?,
+          sync_url = ?,
+          last_synced_at = ?
+      WHERE id = ?
+    `).run(
+      scrapedData.name || community.name,
+      scrapedData.location || community.location,
+      scrapedData.price_range || community.price_range,
+      floorPlansJson,
+      scrapedData.incentives || community.incentives,
+      scrapedData.talking_points || community.talking_points,
+      syncUrl,
+      lastSyncedAt,
+      communityId
+    );
+
+    // Get the updated community
+    const updatedCommunity = db.prepare('SELECT * FROM communities WHERE id = ?').get(communityId);
+
+    // Determine fields found and missing
+    const fields_found = [];
+    const fields_missing = [];
+    if (scrapedData.confidence) {
+      for (const [field, level] of Object.entries(scrapedData.confidence)) {
+        if (level === 'high' || level === 'medium') {
+          fields_found.push(field);
+        } else {
+          fields_missing.push(field);
+        }
+      }
+    }
+
+    res.json({
+      community: updatedCommunity,
+      sync_result: {
+        fields_found,
+        fields_missing,
+        last_synced: lastSyncedAt
+      }
+    });
+
+  } catch (err) {
+    console.error('Error syncing community:', err);
+    res.status(500).json({ error: `Sync failed: ${err.message}` });
+  }
+});
+
+// Check last sync status/timestamp (authenticated users)
+app.get('/api/communities/:id/sync-status', authenticateToken, (req, res) => {
+  const communityId = req.params.id;
+
+  try {
+    const community = db.prepare('SELECT id, name, sync_url, last_synced_at, sync_enabled FROM communities WHERE id = ?').get(communityId);
+    if (!community) {
+      return res.status(404).json({ error: 'Community not found' });
+    }
+
+    res.json({
+      community_id: community.id,
+      name: community.name,
+      sync_url: community.sync_url || null,
+      last_synced_at: community.last_synced_at || null,
+      sync_enabled: !!community.sync_enabled
+    });
+  } catch (err) {
+    console.error('Error fetching sync status:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// --- Persona CRUD (manager only) ---
+
+// List personas for a community
+app.get('/api/communities/:id/personas', authenticateToken, (req, res) => {
+  try {
+    const personas = db.prepare('SELECT * FROM community_personas WHERE community_id = ? ORDER BY persona_name').all(req.params.id);
+    res.json({ personas });
+  } catch (err) {
+    console.error('Error listing personas:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Create persona for a community
+app.post('/api/communities/:id/personas', authenticateToken, requireManager, (req, res) => {
+  const { persona_name, persona_description, buyer_traits, objection_focus, objective } = req.body;
+  if (!persona_name || !persona_description || !buyer_traits || !objection_focus || !objective) {
+    return res.status(400).json({ error: 'All persona fields are required' });
+  }
+  try {
+    const community = db.prepare('SELECT * FROM communities WHERE id = ?').get(req.params.id);
+    if (!community) return res.status(404).json({ error: 'Community not found' });
+
+    const context = getCommunityContext(community);
+    const fullDesc = `${persona_description}\n\nCommunity Info:\n${context}`;
+
+    const result = db.prepare(`
+      INSERT INTO community_personas (community_id, persona_name, persona_description, buyer_traits, objection_focus, objective)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(req.params.id, persona_name, fullDesc, buyer_traits, objection_focus, objective);
+
+    const persona = db.prepare('SELECT * FROM community_personas WHERE id = ?').get(result.lastInsertRowid);
+    res.status(201).json({ persona });
+  } catch (err) {
+    console.error('Error creating persona:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Update persona
+app.put('/api/personas/:id', authenticateToken, requireManager, (req, res) => {
+  const { persona_name, persona_description, buyer_traits, objection_focus, objective } = req.body;
+  try {
+    const existing = db.prepare('SELECT cp.*, c.floor_plans, c.incentives, c.name as cname, c.location, c.price_range FROM community_personas cp JOIN communities c ON cp.community_id = c.id WHERE cp.id = ?').get(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Persona not found' });
+
+    const community = { name: existing.cname, location: existing.location, price_range: existing.price_range, floor_plans: existing.floor_plans, incentives: existing.incentives };
+    const context = getCommunityContext(community);
+    const fullDesc = `${persona_description || existing.persona_description}\n\nCommunity Info:\n${context}`;
+
+    db.prepare(`
+      UPDATE community_personas SET persona_name=?, persona_description=?, buyer_traits=?, objection_focus=?, objective=?
+      WHERE id=?
+    `).run(persona_name || existing.persona_name, fullDesc, buyer_traits || existing.buyer_traits,
+      objection_focus || existing.objection_focus, objective || existing.objective, req.params.id);
+
+    const persona = db.prepare('SELECT * FROM community_personas WHERE id = ?').get(req.params.id);
+    res.json({ persona });
+  } catch (err) {
+    console.error('Error updating persona:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Delete persona
+app.delete('/api/personas/:id', authenticateToken, requireManager, (req, res) => {
+  try {
+    const existing = db.prepare('SELECT id FROM community_personas WHERE id = ?').get(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Persona not found' });
+    db.prepare('DELETE FROM community_personas WHERE id = ?').run(req.params.id);
+    res.json({ message: 'Persona deleted' });
+  } catch (err) {
+    console.error('Error deleting persona:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// --- Manager Dashboard (manager only) ---
+
+// Overall stats
+app.get('/api/manager/stats', authenticateToken, requireManager, (req, res) => {
+  try {
+    const totalReps = db.prepare('SELECT COUNT(*) as c FROM users u JOIN roles r ON u.id = r.user_id WHERE r.role = ?').get('rep');
+    const totalSessions = db.prepare('SELECT COUNT(*) as c FROM sessions WHERE score IS NOT NULL').get();
+    const avgOverall = db.prepare("SELECT ROUND(AVG(CAST(json_extract(score, '$.overall_score') AS INTEGER)), 0) as avg FROM sessions WHERE score IS NOT NULL").get();
+
+    // Compute step averages (% of sessions where each step was hit)
+    const scoredSessions = db.prepare('SELECT score FROM sessions WHERE score IS NOT NULL').all();
+    const stepCounts = {};
+    const stepLabels = { rapport: 'Build Rapport', qualifying: 'Qualify the Buyer', needs_assessment: 'Assess Needs', presentation: 'Present the Home', objection_handling: 'Handle Objections', trial_close: 'Trial Close', ask_for_sale: 'Ask for the Sale' };
+    for (const step of SEVEN_STEPS) stepCounts[step] = { hit: 0, total: 0 };
+
+    for (const row of scoredSessions) {
+      try {
+        const score = JSON.parse(row.score);
+        for (const step of SEVEN_STEPS) {
+          stepCounts[step].total++;
+          if (score.steps_hit && score.steps_hit.includes(step)) {
+            stepCounts[step].hit++;
+          }
+        }
+      } catch {}
+    }
+
+    let weakest = null, strongest = null;
+    const stepAverages = {};
+    for (const step of SEVEN_STEPS) {
+      const pct = stepCounts[step].total > 0 ? Math.round((stepCounts[step].hit / stepCounts[step].total) * 100) : 0;
+      stepAverages[step] = pct;
+      if (!weakest || pct < stepAverages[weakest]) weakest = step;
+      if (!strongest || pct > stepAverages[strongest]) strongest = step;
+    }
+
+    res.json({
+      total_reps: totalReps.c,
+      total_sessions: totalSessions.c,
+      average_overall_score: avgOverall.avg || 0,
+      weakest_step: weakest,
+      strongest_step: strongest || 'rapport',
+      step_averages: stepAverages
+    });
+  } catch (err) {
+    console.error('Manager stats error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// List reps with stats
+app.get('/api/manager/reps', authenticateToken, requireManager, (req, res) => {
+  try {
+    const reps = db.prepare(`
+      SELECT u.id as user_id, u.name, u.email
+      FROM users u JOIN roles r ON u.id = r.user_id
+      WHERE r.role = 'rep'
+    `).all();
+
+    const result = reps.map(rep => {
+      const sessions = db.prepare(`
+        SELECT score, started_at FROM sessions
+        WHERE user_id = ? AND score IS NOT NULL
+        ORDER BY started_at DESC
+      `).all(rep.user_id);
+
+      if (sessions.length === 0) {
+        return { ...rep, total_sessions: 0, average_score: 0, trend: 'none', last_session: null };
+      }
+
+      let totalScore = 0;
+      for (const s of sessions) {
+        try { totalScore += JSON.parse(s.score).overall_score || 0; } catch {}
+      }
+      const avg = Math.round(totalScore / sessions.length);
+
+      // Trend: compare first half vs second half
+      let trend = 'stable';
+      if (sessions.length >= 4) {
+        const mid = Math.floor(sessions.length / 2);
+        let firstHalf = 0, secondHalf = 0;
+        for (let i = 0; i < mid; i++) { try { firstHalf += JSON.parse(sessions[i].score).overall_score || 0; } catch {} }
+        for (let i = mid; i < sessions.length; i++) { try { secondHalf += JSON.parse(sessions[i].score).overall_score || 0; } catch {} }
+        const avgFirst = firstHalf / mid;
+        const avgSecond = sessions.length > mid ? secondHalf / (sessions.length - mid) : 0;
+        if (avgFirst > avgSecond + 5) trend = 'declining';
+        else if (avgSecond > avgFirst + 5) trend = 'improving';
+      }
+
+      return {
+        user_id: rep.user_id,
+        name: rep.name,
+        email: rep.email,
+        total_sessions: sessions.length,
+        average_score: avg,
+        trend,
+        last_session: sessions[0].started_at
+      };
+    });
+
+    res.json(result);
+  } catch (err) {
+    console.error('Manager reps error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Detailed rep stats
+app.get('/api/manager/reps/:id', authenticateToken, requireManager, (req, res) => {
+  try {
+    const rep = db.prepare('SELECT u.id, u.name, u.email FROM users u JOIN roles r ON u.id = r.user_id WHERE u.id = ? AND r.role = ?').get(req.params.id, 'rep');
+    if (!rep) return res.status(404).json({ error: 'Rep not found' });
+
+    const sessions = db.prepare(`
+      SELECT s.score, s.started_at, s.completed_at, sc.persona_name
+      FROM sessions s JOIN scenarios sc ON s.scenario_id = sc.id
+      WHERE s.user_id = ? AND s.score IS NOT NULL
+      ORDER BY s.started_at DESC
+    `).all(req.params.id);
+
+    const stepCounts = {};
+    for (const step of SEVEN_STEPS) stepCounts[step] = { hit: 0, total: 0 };
+
+    let totalScore = 0;
+    const scoreHistory = [];
+
+    for (const s of sessions) {
+      try {
+        const score = JSON.parse(s.score);
+        totalScore += score.overall_score || 0;
+        scoreHistory.push({ score: score.overall_score || 0, persona: s.persona_name, date: s.completed_at });
+        for (const step of SEVEN_STEPS) {
+          stepCounts[step].total++;
+          if (score.steps_hit && score.steps_hit.includes(step)) stepCounts[step].hit++;
+        }
+      } catch {}
+    }
+
+    const stepAverages = {};
+    const flaggedWeakAreas = [];
+    for (const step of SEVEN_STEPS) {
+      const pct = stepCounts[step].total > 0 ? Math.round((stepCounts[step].hit / stepCounts[step].total) * 100) : 0;
+      stepAverages[step] = pct;
+      if (pct < 40 && stepCounts[step].total > 0) flaggedWeakAreas.push(step);
+    }
+
+    res.json({
+      user_id: rep.id,
+      name: rep.name,
+      email: rep.email,
+      total_sessions: sessions.length,
+      average_score: sessions.length > 0 ? Math.round(totalScore / sessions.length) : 0,
+      step_averages: stepAverages,
+      flagged_weak_areas: flaggedWeakAreas,
+      score_history: scoreHistory
+    });
+  } catch (err) {
+    console.error('Manager rep detail error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// --- Leaderboard (all authenticated users) ---
+app.get('/api/leaderboard', authenticateToken, (req, res) => {
+  try {
+    const users = db.prepare(`
+      SELECT u.id as user_id, u.name
+      FROM users u JOIN roles r ON u.id = r.user_id
+      WHERE r.role = 'rep'
+    `).all();
+
+    const entries = [];
+    for (const user of users) {
+      const sessions = db.prepare('SELECT score FROM sessions WHERE user_id = ? AND score IS NOT NULL').all(user.user_id);
+      if (sessions.length === 0) continue;
+
+      let totalScore = 0;
+      for (const s of sessions) { try { totalScore += JSON.parse(s.score).overall_score || 0; } catch {} }
+
+      entries.push({
+        rank: 0,
+        user_id: user.user_id,
+        name: user.name,
+        average_score: Math.round(totalScore / sessions.length),
+        sessions_completed: sessions.length
+      });
+    }
+
+    entries.sort((a, b) => b.average_score - a.average_score);
+    entries.forEach((e, i) => e.rank = i + 1);
+
+    res.json(entries.slice(0, 50));
+  } catch (err) {
+    console.error('Leaderboard error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 // --- Scoring Functions ---
 
 const SEVEN_STEPS = [
@@ -552,6 +1056,66 @@ function generateFallbackScore(transcript) {
   };
 }
 
+// Automatic community sync check on startup (runs in background)
+async function runAutoSyncCheck() {
+  console.log('Running automatic community sync check on startup...');
+  try {
+    const communities = db.prepare('SELECT id, name, sync_url, last_synced_at FROM communities WHERE sync_enabled = 1').all();
+    
+    for (const community of communities) {
+      if (!community.sync_url) continue;
+
+      let shouldSync = false;
+      if (!community.last_synced_at) {
+        shouldSync = true;
+      } else {
+        const lastSynced = new Date(community.last_synced_at);
+        const now = new Date();
+        const diffTime = Math.abs(now - lastSynced);
+        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+        if (diffDays >= 7) {
+          shouldSync = true;
+        }
+      }
+
+      if (shouldSync) {
+        console.log(`Auto-sync triggered for community: ${community.name} (${community.id})`);
+        try {
+          const scrapedData = await scrapers.scrape(community.sync_url);
+          const floorPlansJson = JSON.stringify(scrapedData.floor_plans || []);
+          const lastSyncedAt = new Date().toISOString();
+
+          db.prepare(`
+            UPDATE communities
+            SET name = ?,
+                location = ?,
+                price_range = ?,
+                floor_plans = ?,
+                incentives = ?,
+                talking_points = ?,
+                last_synced_at = ?
+            WHERE id = ?
+          `).run(
+            scrapedData.name || community.name,
+            scrapedData.location || community.location,
+            scrapedData.price_range || community.price_range,
+            floorPlansJson,
+            scrapedData.incentives || community.incentives,
+            scrapedData.talking_points || community.talking_points,
+            lastSyncedAt,
+            community.id
+          );
+          console.log(`Auto-sync completed successfully for: ${community.name}`);
+        } catch (err) {
+          console.error(`Auto-sync failed for community ${community.name}:`, err);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Error running auto-sync check on startup:', err);
+  }
+}
+
 // Catch-all: serve frontend for non-API routes
 app.use((req, res) => {
   if (!req.path.startsWith('/api')) {
@@ -575,4 +1139,7 @@ app.listen(PORT, '0.0.0.0', () => {
     console.warn('⚠️  OPENAI_API_KEY not set — AI persona responses will be simulated.');
     console.warn('   Set the environment variable for real OpenAI-powered buyer personas.');
   }
+  
+  // Trigger auto-sync check on startup
+  runAutoSyncCheck();
 });

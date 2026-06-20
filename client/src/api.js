@@ -53,3 +53,53 @@ export function getResults(sessionId) {
 export function getSessions() {
   return request('/sessions');
 }
+
+// --- Phase 2 API endpoints ---
+
+export function getManagerStats() {
+  return request('/manager/stats');
+}
+
+export function getManagerReps() {
+  return request('/manager/reps');
+}
+
+export function getManagerRepDetail(userId) {
+  return request(`/manager/reps/${userId}`);
+}
+
+export function getLeaderboard() {
+  return request('/leaderboard');
+}
+
+export function getCommunities() {
+  return request('/communities');
+}
+
+export function createCommunity(data) {
+  return request('/communities', { method: 'POST', body: JSON.stringify(data) });
+}
+
+export function updateCommunity(id, data) {
+  return request(`/communities/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+}
+
+export function deleteCommunity(id) {
+  return request(`/communities/${id}`, { method: 'DELETE' });
+}
+
+export function getPersonas(communityId) {
+  return request(`/communities/${communityId}/personas`);
+}
+
+export function createPersona(communityId, data) {
+  return request(`/communities/${communityId}/personas`, { method: 'POST', body: JSON.stringify(data) });
+}
+
+export function updatePersona(id, data) {
+  return request(`/personas/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+}
+
+export function deletePersona(id) {
+  return request(`/personas/${id}`, { method: 'DELETE' });
+}
